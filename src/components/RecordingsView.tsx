@@ -8,6 +8,7 @@ import {
   Video,
 } from 'lucide-react';
 import type { ExportFormat, ExportQuality, RecordingItem } from '../types/studio';
+import { convertVideoInBrowser } from '../utils/clientFfmpeg';
 import { EXPORT_FORMATS, formatBytes, formatDuration } from '../utils/maskGeometry';
 
 interface RecordingsViewProps {
@@ -37,19 +38,30 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
     'avi',
     'gif',
   ]);
+  const [serverFfmpeg, setServerFfmpeg] = useState<boolean | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<number | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch('/api/capabilities')
-      .then((res) => (res.ok ? res.json() : null))
+    fetch('./api/capabilities')
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return res.json();
+      })
       .then((data) => {
-        if (data && Array.isArray(data.formats)) {
+        if (data && data.ffmpegAvailable && Array.isArray(data.formats)) {
+          setServerFfmpeg(true);
           setAvailableFormats(data.formats);
+        } else {
+          setServerFfmpeg(false);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setServerFfmpeg(false);
+      });
   }, []);
 
   const activeItem =
@@ -91,28 +103,42 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
     }
 
     setIsExporting(true);
+    setExportProgress(null);
     try {
-      const params = new URLSearchParams({
-        format: selectedFormat,
-        quality: selectedQuality,
-        sourceExt: activeItem.sourceExt,
-        filename: safeName,
-      });
+      let convertedBlob: Blob;
 
-      const response = await fetch(`/api/export?${params.toString()}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-        },
-        body: activeItem.blob,
-      });
+      if (serverFfmpeg) {
+        const params = new URLSearchParams({
+          format: selectedFormat,
+          quality: selectedQuality,
+          sourceExt: activeItem.sourceExt,
+          filename: safeName,
+        });
 
-      if (!response.ok) {
-        const errData = await response.json().catch(() => null);
-        throw new Error(errData?.error || `Error al exportar (${response.status})`);
+        const response = await fetch(`./api/export?${params.toString()}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+          },
+          body: activeItem.blob,
+        });
+
+        if (!response.ok) {
+          const errData = await response.json().catch(() => null);
+          throw new Error(errData?.error || `Error al exportar (${response.status})`);
+        }
+        convertedBlob = await response.blob();
+      } else {
+        convertedBlob = await convertVideoInBrowser(
+          activeItem.blob,
+          activeItem.sourceExt,
+          selectedFormat,
+          selectedQuality,
+          (pct) => setExportProgress(pct),
+          (msg) => setExportStatus(msg)
+        );
       }
 
-      const convertedBlob = await response.blob();
       triggerBrowserDownload(convertedBlob, `${safeName}.${selectedFormat}`);
       setExportStatus(
         `Exportado en ${selectedFormat.toUpperCase()} (${formatBytes(convertedBlob.size)}).`
@@ -125,6 +151,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
       );
     } finally {
       setIsExporting(false);
+      setExportProgress(null);
     }
   };
 
@@ -346,7 +373,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                   )}
                   {exportStatus && !exportError && (
                     <span className="inline-flex items-center gap-1.5 text-emerald-400">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {!isExporting && <CheckCircle2 className="w-3.5 h-3.5" />}
                       {exportStatus}
                     </span>
                   )}
@@ -361,7 +388,9 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                   {isExporting ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      Convirtiendo a {selectedFormat.toUpperCase()}...
+                      {exportProgress !== null
+                        ? `Convirtiendo (${exportProgress}%)...`
+                        : `Convirtiendo a ${selectedFormat.toUpperCase()}...`}
                     </>
                   ) : (
                     <>
