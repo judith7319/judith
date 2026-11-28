@@ -89,6 +89,22 @@ export interface RecordingItem {
   thumbnailUrl: string;
 }
 
+export interface ExportState {
+  isExporting: boolean;
+  progress: number | null;
+  elapsedSec: number;
+  status: string | null;
+  error: string | null;
+  targetFormat: ExportFormat | null;
+}
+
+export interface ExportEstimate {
+  requiresConversion: boolean;
+  minSec: number;
+  maxSec: number;
+  label: string;
+}
+
 export interface MediaDeviceOption {
   deviceId: string;
   label: string;

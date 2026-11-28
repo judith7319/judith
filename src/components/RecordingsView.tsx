@@ -9,8 +9,13 @@ import {
   Video,
   Zap,
 } from 'lucide-react';
-import type { ExportFormat, ExportQuality, RecordingItem } from '../types/studio';
-import { convertVideoInBrowser } from '../utils/clientFfmpeg';
+import type {
+  ExportEstimate,
+  ExportFormat,
+  ExportQuality,
+  ExportState,
+  RecordingItem,
+} from '../types/studio';
 import { EXPORT_FORMATS, formatBytes, formatDuration } from '../utils/maskGeometry';
 
 interface RecordingsViewProps {
@@ -20,63 +25,20 @@ interface RecordingsViewProps {
   onDelete: (id: string) => void;
   onRename: (id: string, name: string) => void;
   onBackToStudio: () => void;
-}
-
-function formatApproxRange(minSec: number, maxSec: number): string {
-  const lo = Math.max(2, Math.round(minSec));
-  const hi = Math.max(lo + 2, Math.round(maxSec));
-  if (hi < 60) {
-    return `${lo}–${hi} segundos`;
-  }
-  const loMin = Math.max(1, Math.round(lo / 60));
-  const hiMin = Math.max(loMin, Math.ceil(hi / 60));
-  if (loMin === hiMin) {
-    return `~${loMin} ${loMin === 1 ? 'minuto' : 'minutos'}`;
-  }
-  return `${loMin}–${hiMin} minutos`;
-}
-
-function estimateConversionRange(
-  item: RecordingItem,
-  targetFormat: ExportFormat,
-  quality: ExportQuality,
-  isServer: boolean
-): string {
-  const durSec = Math.max(2, item.durationMs / 1000);
-  const resFactor = Math.max(0.45, Math.min(2.2, (item.width * item.height) / (1920 * 1080)));
-  const qFactor = quality === 'high' ? 1.3 : quality === 'compact' ? 0.75 : 1.0;
-
-  let minMult = 1.5;
-  let maxMult = 3.0;
-  let overhead = isServer ? 2 : 5;
-
-  if (isServer) {
-    if (targetFormat === 'webm') {
-      minMult = 0.5;
-      maxMult = 1.05;
-    } else if (targetFormat === 'gif') {
-      minMult = 0.3;
-      maxMult = 0.7;
-    } else {
-      minMult = 0.2;
-      maxMult = 0.45;
-    }
-  } else {
-    if (targetFormat === 'webm') {
-      minMult = 2.0;
-      maxMult = 4.2;
-    } else if (targetFormat === 'gif') {
-      minMult = 1.1;
-      maxMult = 2.2;
-    } else {
-      minMult = 1.5;
-      maxMult = 3.2;
-    }
-  }
-
-  const minSec = overhead + durSec * minMult * resFactor * qFactor;
-  const maxSec = overhead + 3 + durSec * maxMult * resFactor * qFactor;
-  return formatApproxRange(minSec, maxSec);
+  serverFfmpeg: boolean;
+  availableExportFormats: ExportFormat[];
+  exportState: ExportState;
+  estimateExportDuration: (
+    item: RecordingItem,
+    targetFormat: ExportFormat,
+    quality: ExportQuality
+  ) => ExportEstimate;
+  onExportRecording: (
+    item: RecordingItem,
+    targetFormat?: ExportFormat,
+    quality?: ExportQuality
+  ) => Promise<void>;
+  onClearExportFeedback: () => void;
 }
 
 export const RecordingsView: React.FC<RecordingsViewProps> = ({
@@ -86,6 +48,12 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
   onDelete,
   onRename,
   onBackToStudio,
+  serverFfmpeg,
+  availableExportFormats,
+  exportState,
+  estimateExportDuration,
+  onExportRecording,
+  onClearExportFeedback,
 }) => {
   const activeItem =
     recordings.find((r) => r.id === selectedId) ?? recordings[0] ?? null;
@@ -94,160 +62,22 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
 
   const [selectedFormat, setSelectedFormat] = useState<ExportFormat>(nativeFormat);
   const [selectedQuality, setSelectedQuality] = useState<ExportQuality>('high');
-  const [availableFormats, setAvailableFormats] = useState<string[]>([
-    'mp4',
-    'webm',
-    'mov',
-    'mkv',
-    'avi',
-    'gif',
-  ]);
-  const [serverFfmpeg, setServerFfmpeg] = useState<boolean>(false);
-  const [isExporting, setIsExporting] = useState(false);
-  const [exportProgress, setExportProgress] = useState<number | null>(null);
-  const [exportElapsedSec, setExportElapsedSec] = useState(0);
-  const [exportStatus, setExportStatus] = useState<string | null>(null);
-  const [exportError, setExportError] = useState<string | null>(null);
 
-  // Sync default selected format to the recorded clip's native format whenever clip changes
+  // Always default to the original recorded format when switching clips
   useEffect(() => {
     if (activeItem) {
       const nat = (activeItem.sourceExt === 'mp4' ? 'mp4' : 'webm') as ExportFormat;
       setSelectedFormat(nat);
-      setExportStatus(null);
-      setExportError(null);
+      onClearExportFeedback();
     }
-  }, [activeItem?.id, activeItem?.sourceExt]);
+  }, [activeItem?.id, activeItem?.sourceExt, onClearExportFeedback]);
 
-  useEffect(() => {
-    fetch('./api/capabilities')
-      .then(async (res) => {
-        const ct = res.headers.get('content-type') || '';
-        if (!res.ok || !ct.includes('application/json')) return null;
-        return res.json();
-      })
-      .then((data) => {
-        if (data && data.ffmpegAvailable && Array.isArray(data.formats)) {
-          setServerFfmpeg(true);
-          setAvailableFormats(data.formats);
-        } else {
-          setServerFfmpeg(false);
-        }
-      })
-      .catch(() => {
-        setServerFfmpeg(false);
-      });
-  }, []);
+  const estimate = useMemo(() => {
+    if (!activeItem) return null;
+    return estimateExportDuration(activeItem, selectedFormat, selectedQuality);
+  }, [activeItem, estimateExportDuration, selectedFormat, selectedQuality]);
 
-  useEffect(() => {
-    if (!isExporting) {
-      setExportElapsedSec(0);
-      return;
-    }
-    const started = Date.now();
-    const id = window.setInterval(() => {
-      setExportElapsedSec(Math.floor((Date.now() - started) / 1000));
-    }, 500);
-    return () => window.clearInterval(id);
-  }, [isExporting]);
-
-  const requiresConversion = activeItem
-    ? selectedFormat !== activeItem.sourceExt
-    : false;
-
-  const estimatedTimeLabel = useMemo(() => {
-    if (!activeItem || !requiresConversion) return null;
-    return estimateConversionRange(
-      activeItem,
-      selectedFormat,
-      selectedQuality,
-      serverFfmpeg
-    );
-  }, [activeItem, requiresConversion, selectedFormat, selectedQuality, serverFfmpeg]);
-
-  const triggerBrowserDownload = (blob: Blob, filename: string) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  };
-
-  const handleExport = async () => {
-    if (!activeItem || isExporting) return;
-    setExportError(null);
-    setExportStatus(null);
-
-    const safeName =
-      activeItem.name
-        .replace(/[^a-z0-9\-_\s]/gi, '')
-        .trim()
-        .replace(/\s+/g, '-') || 'grabacion-prisma';
-
-    // Default native format: instant download with zero conversion wait
-    if (selectedFormat === activeItem.sourceExt) {
-      triggerBrowserDownload(activeItem.blob, `${safeName}.${activeItem.sourceExt}`);
-      setExportStatus(
-        `Descargado al instante en formato original ${activeItem.sourceExt.toUpperCase()} (${formatBytes(activeItem.sizeBytes)}).`
-      );
-      return;
-    }
-
-    setIsExporting(true);
-    setExportProgress(null);
-    try {
-      let convertedBlob: Blob;
-
-      if (serverFfmpeg) {
-        const params = new URLSearchParams({
-          format: selectedFormat,
-          quality: selectedQuality,
-          sourceExt: activeItem.sourceExt,
-          filename: safeName,
-        });
-
-        const response = await fetch(`./api/export?${params.toString()}`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/octet-stream',
-          },
-          body: activeItem.blob,
-        });
-
-        if (!response.ok) {
-          const errData = await response.json().catch(() => null);
-          throw new Error(errData?.error || `Error al exportar (${response.status})`);
-        }
-        convertedBlob = await response.blob();
-      } else {
-        convertedBlob = await convertVideoInBrowser(
-          activeItem.blob,
-          activeItem.sourceExt,
-          selectedFormat,
-          selectedQuality,
-          (pct) => setExportProgress(pct),
-          (msg) => setExportStatus(msg)
-        );
-      }
-
-      triggerBrowserDownload(convertedBlob, `${safeName}.${selectedFormat}`);
-      setExportStatus(
-        `Convertido y descargado en ${selectedFormat.toUpperCase()} (${formatBytes(convertedBlob.size)}).`
-      );
-    } catch (err) {
-      setExportError(
-        err instanceof Error
-          ? err.message
-          : 'No se pudo completar la exportación.'
-      );
-    } finally {
-      setIsExporting(false);
-      setExportProgress(null);
-    }
-  };
+  const requiresConversion = estimate?.requiresConversion ?? false;
 
   if (recordings.length === 0) {
     return (
@@ -259,7 +89,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
           Aún no hay grabaciones
         </h2>
         <p className="text-sm text-slate-400 max-w-md mb-6">
-          Cuando detengas una grabación en el estudio, aparecerá aquí lista para descargar de inmediato o convertir opcionalmente a otros formatos.
+          Cuando detengas una grabación en el estudio, aparecerá aquí lista para descargar de inmediato en su formato original o convertirla opcionalmente a otros formatos.
         </p>
         <button
           type="button"
@@ -340,7 +170,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
       {activeItem && (
         <div className="flex-1 overflow-y-auto p-4 lg:p-8">
           <div className="max-w-4xl mx-auto space-y-6">
-            {/* Clip Header & Quick Native Download */}
+            {/* Clip Header & Instant Native Download */}
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex-1 min-w-[220px]">
                 <input
@@ -364,15 +194,9 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
-                  const safeName =
-                    activeItem.name
-                      .replace(/[^a-z0-9\-_\s]/gi, '')
-                      .trim()
-                      .replace(/\s+/g, '-') || 'grabacion';
-                  triggerBrowserDownload(activeItem.blob, `${safeName}.${activeItem.sourceExt}`);
-                }}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                disabled={exportState.isExporting}
+                onClick={() => onExportRecording(activeItem)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Zap className="w-3.5 h-3.5" />
                 Descarga rápida (.{activeItem.sourceExt})
@@ -398,7 +222,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                     Exportar grabación
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Por defecto descarga el formato original sin espera. Opcionalmente elige otro formato para convertirlo.
+                    Por defecto descarga el formato original sin procesamiento. También puedes convertir opcionalmente a otro formato.
                   </p>
                 </div>
 
@@ -415,7 +239,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                       <button
                         key={q.id}
                         type="button"
-                        disabled={isExporting}
+                        disabled={exportState.isExporting}
                         onClick={() => setSelectedQuality(q.id)}
                         className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50 ${
                           selectedQuality === q.id
@@ -430,21 +254,20 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                 )}
               </div>
 
-              {/* Format Cards Grid */}
+              {/* Optional Format Selector Grid */}
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 {EXPORT_FORMATS.map((fmt) => {
-                  const supported = availableFormats.includes(fmt.id);
+                  const supported = availableExportFormats.includes(fmt.id);
                   const isNative = fmt.id === activeItem.sourceExt;
                   const active = selectedFormat === fmt.id;
                   return (
                     <button
                       key={fmt.id}
                       type="button"
-                      disabled={!supported || isExporting}
+                      disabled={!supported || exportState.isExporting}
                       onClick={() => {
                         setSelectedFormat(fmt.id);
-                        setExportStatus(null);
-                        setExportError(null);
+                        onClearExportFeedback();
                       }}
                       className={`p-3 rounded-lg border text-left transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                         active
@@ -470,39 +293,41 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                 })}
               </div>
 
-              {/* Conversion Warning + Estimated Time when picking non-native format */}
-              {requiresConversion && estimatedTimeLabel && (
+              {/* Pre-Conversion Time Estimate Warning */}
+              {requiresConversion && estimate && (
                 <div className="p-3.5 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-start gap-3 text-xs text-amber-100">
                   <Clock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                   <div className="space-y-1 leading-relaxed">
                     <div>
                       Convertir de <span className="font-mono font-semibold uppercase">{activeItem.sourceExt}</span> a{' '}
                       <span className="font-mono font-semibold uppercase">{selectedFormat}</span> requiere recodificar el video
-                      {!serverFfmpeg ? ' directamente en tu navegador' : ''}, por lo que tomará un momento antes de iniciar la descarga.
+                      {!serverFfmpeg ? ' en tu navegador' : ''}, por lo que tendrá un tiempo de espera antes de descargarse.
                     </div>
                     <div className="text-amber-300 font-medium tabular-nums">
-                      Tiempo estimado aproximado: {estimatedTimeLabel}
+                      Duración estimada de conversión: ~{estimate.label}
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* Export Progress Bar when converting */}
-              {isExporting && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs text-slate-300 font-mono tabular-nums">
+              {/* Informative Conversion Progress Bar */}
+              {exportState.isExporting && (
+                <div className="p-3 rounded-lg bg-[#0B0D11] border border-white/[0.08] space-y-2">
+                  <div className="flex items-center justify-between text-xs text-slate-200 font-mono tabular-nums">
                     <span>
-                      {exportProgress !== null
-                        ? `Progreso: ${exportProgress}%`
-                        : 'Procesando video...'}
+                      {exportState.status || `Convirtiendo a ${selectedFormat.toUpperCase()}...`}
+                      {exportState.progress !== null ? ` (${exportState.progress}%)` : ''}
                     </span>
-                    <span>Transcurrido: {formatDuration(exportElapsedSec * 1000)}</span>
+                    <span className="text-slate-400">
+                      Transcurrido: {formatDuration(exportState.elapsedSec * 1000)}
+                      {estimate?.requiresConversion ? ` · Est. ~${estimate.label}` : ''}
+                    </span>
                   </div>
-                  <div className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden">
+                  <div className="h-2 w-full rounded-full bg-white/[0.08] overflow-hidden">
                     <div
                       className="h-full bg-blue-500 transition-[width] duration-200"
                       style={{
-                        width: `${exportProgress !== null ? Math.max(4, exportProgress) : 35}%`,
+                        width: `${exportState.progress !== null ? Math.max(4, exportState.progress) : 25}%`,
                       }}
                     />
                   </div>
@@ -512,32 +337,34 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
               {/* Export Action & Status */}
               <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-white/[0.06]">
                 <div className="text-xs min-h-[20px]">
-                  {exportError && (
-                    <span className="text-rose-400">{exportError}</span>
+                  {exportState.error && (
+                    <span className="text-rose-400">{exportState.error}</span>
                   )}
-                  {exportStatus && !exportError && (
+                  {exportState.status && !exportState.isExporting && !exportState.error && (
                     <span className="inline-flex items-center gap-1.5 text-emerald-400">
-                      {!isExporting && <CheckCircle2 className="w-3.5 h-3.5" />}
-                      {exportStatus}
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {exportState.status}
                     </span>
                   )}
                 </div>
 
                 <button
                   type="button"
-                  disabled={isExporting}
-                  onClick={handleExport}
+                  disabled={exportState.isExporting}
+                  onClick={() =>
+                    onExportRecording(activeItem, selectedFormat, selectedQuality)
+                  }
                   className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-55 ${
                     requiresConversion
                       ? 'bg-blue-600 hover:bg-blue-500'
                       : 'bg-emerald-600 hover:bg-emerald-500'
                   }`}
                 >
-                  {isExporting ? (
+                  {exportState.isExporting ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      {exportProgress !== null
-                        ? `Convirtiendo (${exportProgress}%)...`
+                      {exportState.progress !== null
+                        ? `Convirtiendo (${exportState.progress}%)...`
                         : `Convirtiendo a ${selectedFormat.toUpperCase()}...`}
                     </>
                   ) : requiresConversion ? (
@@ -548,7 +375,7 @@ export const RecordingsView: React.FC<RecordingsViewProps> = ({
                   ) : (
                     <>
                       <Download className="w-4 h-4" />
-                      Descargar {selectedFormat.toUpperCase()} (instantáneo)
+                      Descargar {selectedFormat.toUpperCase()} (sin espera)
                     </>
                   )}
                 </button>

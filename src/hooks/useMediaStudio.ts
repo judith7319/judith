@@ -4,12 +4,17 @@ import type {
   CameraConfig,
   CaptureMode,
   CropRect,
+  ExportEstimate,
+  ExportFormat,
+  ExportQuality,
+  ExportState,
   MediaDeviceOption,
   RecordingItem,
   RecordingSettings,
   RecordingStatus,
 } from '../types/studio';
-import { getAspectNumeric, traceMaskPath } from '../utils/maskGeometry';
+import { convertVideoInBrowser } from '../utils/clientFfmpeg';
+import { formatBytes, getAspectNumeric, traceMaskPath } from '../utils/maskGeometry';
 
 const DEFAULT_CAMERA: CameraConfig = {
   enabled: false,
@@ -143,6 +148,24 @@ export function useMediaStudio() {
 
   const [recordings, setRecordings] = useState<RecordingItem[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [serverFfmpeg, setServerFfmpeg] = useState<boolean>(false);
+  const [availableExportFormats, setAvailableExportFormats] = useState<ExportFormat[]>([
+    'mp4',
+    'webm',
+    'mov',
+    'mkv',
+    'avi',
+    'gif',
+  ]);
+  const [exportState, setExportState] = useState<ExportState>({
+    isExporting: false,
+    progress: null,
+    elapsedSec: 0,
+    status: null,
+    error: null,
+    targetFormat: null,
+  });
 
   // Latest state refs for compositor worker loop
   const stateRef = useRef({
@@ -279,6 +302,24 @@ export function useMediaStudio() {
     };
   }, [refreshDevices]);
 
+  // Proactively detect if display-capture is unavailable or blocked by iframe Permissions-Policy
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
+      setDisplayCaptureBlocked(true);
+      return;
+    }
+    const docAny = document as unknown as {
+      featurePolicy?: { allowsFeature?: (name: string) => boolean };
+      permissionsPolicy?: { allowsFeature?: (name: string) => boolean };
+    };
+    const allows =
+      docAny.permissionsPolicy?.allowsFeature?.('display-capture') ??
+      docAny.featurePolicy?.allowsFeature?.('display-capture');
+    if (allows === false) {
+      setDisplayCaptureBlocked(true);
+    }
+  }, []);
+
   const stopScreenCapture = useCallback(() => {
     if (sysSourceRef.current) {
       sysSourceRef.current.disconnect();
@@ -352,18 +393,33 @@ export function useMediaStudio() {
           };
           stream = await navigator.mediaDevices.getDisplayMedia(constraints);
         } catch (firstErr) {
-          // Retry with minimal constraints if displaySurface/frameRate is rejected
-          if (
-            firstErr instanceof Error &&
-            (firstErr.name === 'OverconstrainedError' ||
-              firstErr.name === 'TypeError')
-          ) {
+          const firstName = firstErr instanceof Error ? firstErr.name : '';
+          const firstMsg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+          const isPolicyOrCancel =
+            firstName === 'NotAllowedError' ||
+            firstMsg.includes('policy') ||
+            firstMsg.includes('disallowed');
+
+          if (isPolicyOrCancel) {
+            throw firstErr;
+          }
+
+          // Fallback 1: plain video + audio without displaySurface/frameRate hints
+          try {
             stream = await navigator.mediaDevices.getDisplayMedia({
               video: true,
               audio: true,
             });
-          } else {
-            throw firstErr;
+          } catch (secondErr) {
+            const secondName = secondErr instanceof Error ? secondErr.name : '';
+            if (secondName === 'NotAllowedError') {
+              throw secondErr;
+            }
+            // Fallback 2: video only (in case system audio loopback is unsupported)
+            stream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: false,
+            });
           }
         }
 
@@ -374,6 +430,14 @@ export function useMediaStudio() {
         const videoEl = screenVideoRef.current;
         if (videoEl) {
           videoEl.srcObject = stream;
+          videoEl.onloadedmetadata = () => {
+            if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+              setScreenDims({
+                width: videoEl.videoWidth,
+                height: videoEl.videoHeight,
+              });
+            }
+          };
           await videoEl.play().catch(() => {});
         }
 
@@ -413,22 +477,36 @@ export function useMediaStudio() {
           setIsEditingCrop(false);
         }
       } catch (err) {
+        const errName = err instanceof Error ? err.name : '';
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        const docAny = document as unknown as {
+          featurePolicy?: { allowsFeature?: (name: string) => boolean };
+          permissionsPolicy?: { allowsFeature?: (name: string) => boolean };
+        };
+        const policyAllows =
+          docAny.permissionsPolicy?.allowsFeature?.('display-capture') ??
+          docAny.featurePolicy?.allowsFeature?.('display-capture') ??
+          true;
+
         const policyBlocked =
+          !policyAllows ||
           msg.includes('policy') ||
           msg.includes('disallowed') ||
-          msg.includes('permission') ||
           msg.includes('display-capture');
 
         if (policyBlocked) {
           setDisplayCaptureBlocked(true);
           setErrorMessage(
-            'El navegador bloqueó la captura de pantalla dentro del marco incrustado (Permissions-Policy). Abre el estudio en una pestaña nueva para elegir pantalla/ventana/área, o carga un video o imagen local.'
+            'La vista integrada bloquea la captura de pantalla (Permissions-Policy). Abre el estudio en una pestaña nueva para elegir pantalla/ventana/área, o carga un video o imagen de fondo.'
           );
-        } else if (err instanceof Error && err.name === 'NotAllowedError') {
-          setErrorMessage('Se canceló la selección de pantalla.');
+        } else if (errName === 'NotAllowedError') {
+          setErrorMessage(
+            'No se otorgó permiso o se canceló la selección de pantalla.'
+          );
         } else {
-          setErrorMessage('No se pudo capturar la pantalla en este navegador.');
+          setErrorMessage(
+            `No se pudo iniciar la captura de pantalla${errName ? ` (${errName})` : ''}.`
+          );
         }
       }
     },
@@ -1060,6 +1138,256 @@ export function useMediaStudio() {
     setRecordings((prev) => prev.map((r) => (r.id === id ? { ...r, name } : r)));
   }, []);
 
+  // Detect server-side FFmpeg availability for faster conversions
+  useEffect(() => {
+    fetch('./api/capabilities')
+      .then(async (res) => {
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) return null;
+        return res.json();
+      })
+      .then((data) => {
+        if (data && data.ffmpegAvailable && Array.isArray(data.formats)) {
+          setServerFfmpeg(true);
+          setAvailableExportFormats(data.formats as ExportFormat[]);
+        } else {
+          setServerFfmpeg(false);
+        }
+      })
+      .catch(() => {
+        setServerFfmpeg(false);
+      });
+  }, []);
+
+  const clearExportFeedback = useCallback(() => {
+    setExportState((prev) => ({
+      ...prev,
+      status: null,
+      error: null,
+      progress: null,
+    }));
+  }, []);
+
+  const estimateExportDuration = useCallback(
+    (
+      item: RecordingItem,
+      targetFormat: ExportFormat,
+      quality: ExportQuality
+    ): ExportEstimate => {
+      if (targetFormat === item.sourceExt) {
+        return {
+          requiresConversion: false,
+          minSec: 0,
+          maxSec: 0,
+          label: 'Instantáneo (sin conversión)',
+        };
+      }
+
+      const durSec = Math.max(2, item.durationMs / 1000);
+      const resFactor = Math.max(
+        0.45,
+        Math.min(2.2, (item.width * item.height) / (1920 * 1080))
+      );
+      const qFactor = quality === 'high' ? 1.3 : quality === 'compact' ? 0.75 : 1.0;
+
+      let minMult = 1.5;
+      let maxMult = 3.0;
+      const overhead = serverFfmpeg ? 2 : 5;
+
+      if (serverFfmpeg) {
+        if (targetFormat === 'webm') {
+          minMult = 0.5;
+          maxMult = 1.05;
+        } else if (targetFormat === 'gif') {
+          minMult = 0.3;
+          maxMult = 0.7;
+        } else {
+          minMult = 0.2;
+          maxMult = 0.45;
+        }
+      } else {
+        if (targetFormat === 'webm') {
+          minMult = 2.0;
+          maxMult = 4.2;
+        } else if (targetFormat === 'gif') {
+          minMult = 1.1;
+          maxMult = 2.2;
+        } else {
+          minMult = 1.5;
+          maxMult = 3.2;
+        }
+      }
+
+      const minSec = Math.max(2, Math.round(overhead + durSec * minMult * resFactor * qFactor));
+      const maxSec = Math.max(
+        minSec + 2,
+        Math.round(overhead + 3 + durSec * maxMult * resFactor * qFactor)
+      );
+
+      let label: string;
+      if (maxSec < 60) {
+        label = `${minSec}–${maxSec} segundos`;
+      } else {
+        const loMin = Math.max(1, Math.round(minSec / 60));
+        const hiMin = Math.max(loMin, Math.ceil(maxSec / 60));
+        label =
+          loMin === hiMin
+            ? `~${loMin} ${loMin === 1 ? 'minuto' : 'minutos'}`
+            : `${loMin}–${hiMin} minutos`;
+      }
+
+      return {
+        requiresConversion: true,
+        minSec,
+        maxSec,
+        label,
+      };
+    },
+    [serverFfmpeg]
+  );
+
+  const triggerFileDownload = useCallback((blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, []);
+
+  const exportRecording = useCallback(
+    async (
+      item: RecordingItem,
+      targetFormat?: ExportFormat,
+      quality: ExportQuality = 'high'
+    ) => {
+      if (exportState.isExporting) return;
+
+      const resolvedFormat = (targetFormat ?? item.sourceExt) as ExportFormat;
+      const safeName =
+        item.name
+          .replace(/[^a-z0-9\-_\s]/gi, '')
+          .trim()
+          .replace(/\s+/g, '-') || 'grabacion-prisma';
+
+      // Default path: deliver original recorded format immediately without processing
+      if (resolvedFormat === item.sourceExt) {
+        triggerFileDownload(item.blob, `${safeName}.${item.sourceExt}`);
+        setExportState({
+          isExporting: false,
+          progress: null,
+          elapsedSec: 0,
+          status: `Descargado al instante en formato original ${item.sourceExt.toUpperCase()} (${formatBytes(item.sizeBytes)}).`,
+          error: null,
+          targetFormat: resolvedFormat,
+        });
+        return;
+      }
+
+      const estimate = estimateExportDuration(item, resolvedFormat, quality);
+      const startedAt = Date.now();
+
+      setExportState({
+        isExporting: true,
+        progress: 4,
+        elapsedSec: 0,
+        status: `Preparando conversión a ${resolvedFormat.toUpperCase()}...`,
+        error: null,
+        targetFormat: resolvedFormat,
+      });
+
+      const elapsedTimer = window.setInterval(() => {
+        const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+        setExportState((prev) => {
+          if (!prev.isExporting) return prev;
+          // If server FFmpeg doesn't stream granular progress, advance smoothly toward 90% based on estimate
+          const estimatedMid = Math.max(4, (estimate.minSec + estimate.maxSec) / 2);
+          const estimatedPct = serverFfmpeg
+            ? Math.min(92, Math.max(prev.progress ?? 5, Math.round((elapsed / estimatedMid) * 90)))
+            : prev.progress;
+          return {
+            ...prev,
+            elapsedSec: elapsed,
+            progress: estimatedPct,
+          };
+        });
+      }, 400);
+
+      try {
+        let convertedBlob: Blob;
+
+        if (serverFfmpeg) {
+          setExportState((prev) => ({
+            ...prev,
+            status: `Convirtiendo a ${resolvedFormat.toUpperCase()}...`,
+          }));
+          const params = new URLSearchParams({
+            format: resolvedFormat,
+            quality,
+            sourceExt: item.sourceExt,
+            filename: safeName,
+          });
+          const response = await fetch(`./api/export?${params.toString()}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+            },
+            body: item.blob,
+          });
+          if (!response.ok) {
+            const errData = await response.json().catch(() => null);
+            throw new Error(errData?.error || `Error al exportar (${response.status})`);
+          }
+          convertedBlob = await response.blob();
+        } else {
+          convertedBlob = await convertVideoInBrowser(
+            item.blob,
+            item.sourceExt,
+            resolvedFormat,
+            quality,
+            (pct) =>
+              setExportState((prev) => ({
+                ...prev,
+                progress: pct,
+              })),
+            (msg) =>
+              setExportState((prev) => ({
+                ...prev,
+                status: msg,
+              }))
+          );
+        }
+
+        triggerFileDownload(convertedBlob, `${safeName}.${resolvedFormat}`);
+        setExportState({
+          isExporting: false,
+          progress: 100,
+          elapsedSec: Math.floor((Date.now() - startedAt) / 1000),
+          status: `Convertido y descargado en ${resolvedFormat.toUpperCase()} (${formatBytes(convertedBlob.size)}).`,
+          error: null,
+          targetFormat: resolvedFormat,
+        });
+      } catch (err) {
+        setExportState({
+          isExporting: false,
+          progress: null,
+          elapsedSec: Math.floor((Date.now() - startedAt) / 1000),
+          status: null,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo completar la exportación.',
+          targetFormat: resolvedFormat,
+        });
+      } finally {
+        window.clearInterval(elapsedTimer);
+      }
+    },
+    [estimateExportDuration, exportState.isExporting, serverFfmpeg, triggerFileDownload]
+  );
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
@@ -1125,5 +1453,11 @@ export function useMediaStudio() {
     stopRecording,
     deleteRecording,
     renameRecording,
+    serverFfmpeg,
+    availableExportFormats,
+    exportState,
+    estimateExportDuration,
+    exportRecording,
+    clearExportFeedback,
   };
 }
